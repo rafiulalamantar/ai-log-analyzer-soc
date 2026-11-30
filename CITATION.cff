@@ -9,9 +9,9 @@ authors:
     given-names: Md Zakaria
 repository-code: "https://github.com/rafiulalamantar/ai-log-analyzer-soc"
 license: MIT
-version: 1.1.0
+version: 1.2.0
 doi: 10.5281/zenodo.23331565
-date-released: 2026-10-13
+date-released: 2026-12-01
 keywords:
   - security operations center
   - log analysis
