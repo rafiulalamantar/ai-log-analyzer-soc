@@ -144,6 +144,7 @@ def test_app_full_analysis(dashboard):
     next(b for b in dashboard.button if b.label == "Full analysis").click().run()
     assert not dashboard.exception
     assert any(t.value == STUB.attack_type for t in dashboard.subheader)
+    assert dashboard.get("download_button")[0].proto.label == "Download incident report"
 
 
 def test_app_rules_only_does_not_call_silence_benign(dashboard):

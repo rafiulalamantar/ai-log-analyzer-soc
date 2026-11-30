@@ -5,13 +5,16 @@
 The API must be running (see README). Point at another host with SOC_API.
 """
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import client  # noqa: E402
+from app.report import build_report  # noqa: E402
 
 st.set_page_config(page_title="SOC Log Analyzer", page_icon="🛡️", layout="wide")
 
@@ -201,3 +204,11 @@ with side:
     render_label(a["verdict"], a["severity"], tid)
 
 st.caption(f"`{result['model']}` · prompt `{result['prompt_version']}`")
+
+st.download_button(
+    "Download incident report",
+    build_report(result, log_text, source_hint),
+    file_name=f"incident-{datetime.now():%Y%m%d-%H%M%S}.md",
+    mime="text/markdown",
+    icon="📄",
+)
