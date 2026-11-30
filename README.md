@@ -40,7 +40,7 @@ Ollama, and it runs on the same machine.
 | Evaluation harness | done (`scripts/evaluate.py`) |
 | Test suite | 115 tests, runs without Ollama |
 | Streamlit dashboard | done |
-| Incident report (Markdown download) | done |
+| Incident report (PDF download) | done |
 | n8n triage workflow | done |
 
 ## Setup
@@ -140,7 +140,7 @@ Opens at http://localhost:8501. Point it at another API with `SOC_API=http://hos
   evidence lines, indicators, recommendations, and the rule signals beside them.
   A banner shows when the rules raised the model's severity.
 - **Download incident report:** after a full analysis, saves the result as a
-  Markdown file (`incident-<date>-<time>.md`), described below.
+  PDF (`incident-<date>-<time>.pdf`), described below.
 - **Against the label:** for corpus samples, the result is scored the same way
   `scripts/evaluate.py` scores it. On `samples/` that is agreement with the dev
   set the detector was written against, not accuracy; the page says so.
@@ -156,11 +156,12 @@ response shape and what the dashboard reads fails the suite.
 
 ### Incident report
 
-`app/report.py` turns one `/analyze` response into a Markdown report:
+`app/report.py` turns one `/analyze` response into a PDF report (A4, built with
+[fpdf2](https://py-pdf.github.io/fpdf2/)):
 
 | Section | Contents |
 |---|---|
-| Header | time generated, log source, model, prompt version, analysis time |
+| Header | time generated, log source, model, prompt version, analysis time; the rule under the title takes the severity's colour |
 | Assessment | verdict, severity, confidence, attack type, MITRE ATT&CK link; a note if the rules raised the severity |
 | Summary | the model's explanation |
 | Indicators of compromise | IPs, users, hosts, processes, files |
@@ -172,12 +173,14 @@ response shape and what the dashboard reads fails the suite.
 Other clients can produce the same report from a saved response:
 
 ```python
-from app.report import build_report
-markdown = build_report(response_json, log_text, source="auth.log")
+from app.report import build_pdf
+Path("incident.pdf").write_bytes(build_pdf(response_json, log_text, source="auth.log"))
 ```
 
-Markdown opens in any editor and renders on GitHub. To get a PDF, open the
-file in a Markdown viewer and print it.
+The PDF uses the built-in PDF fonts, which cover Latin-1 only. Common
+typography (dashes, curly quotes) is converted; any other character outside
+Latin-1, such as Bengali text or emoji in a log, prints as `?` instead of
+failing the export.
 
 ## Run with Docker
 
@@ -283,7 +286,7 @@ app/
   config.py            environment-driven settings
   mitre.py             curated ATT&CK catalogue for log analysis
   prefilter.py         deterministic rules + severity floor
-  report.py            renders an /analyze result as a Markdown incident report
+  report.py            renders an /analyze result as a PDF incident report
   prompts/
     analyze_v1.txt     v1: plain instructions (kept for comparison)
     analyze_v2.txt     v2: escalation rules + few-shot (default)
@@ -311,7 +314,7 @@ tests/
   test_prefilter.py    every rule, both directions
   test_corpus.py       label integrity: unscoreable labels fail the build
   test_dashboard.py    dashboard client and AppTest runs against the in-process API
-  test_report.py       incident report sections, escaping of log text
+  test_report.py       incident report sections; the PDF renders, even for awkward logs
   test_n8n.py          workflow wiring, and API fields it reads vs the response models
 ```
 

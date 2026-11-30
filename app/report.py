@@ -1,9 +1,15 @@
-"""Incident report: one /analyze result rendered as a Markdown document.
+"""Incident report: one /analyze result rendered as a PDF.
 
-Pure function over the JSON the API already returns, so the dashboard (and any
-other client) can produce the same report without another model call.
+`report_blocks` turns the JSON the API already returns into an ordered list of
+blocks (headings, paragraphs, tables, code); `build_pdf` lays those out with
+fpdf2. Splitting the two keeps the content testable without parsing a PDF, and
+the report never needs another model call.
 """
 from datetime import datetime, timezone
+
+from fpdf import FPDF
+from fpdf.enums import XPos, YPos
+from fpdf.fonts import FontFace
 
 INDICATOR_LABELS = {
     "ips": "IP addresses",
@@ -13,107 +19,171 @@ INDICATOR_LABELS = {
     "files": "Files",
 }
 
+SEVERITY_RGB = {
+    "info": (107, 114, 128),
+    "low": (37, 99, 235),
+    "medium": (202, 138, 4),
+    "high": (234, 88, 12),
+    "critical": (220, 38, 38),
+}
 
-def _attack_url(technique_id: str) -> str:
+# The built-in PDF fonts are Latin-1 only; map common typography first so it
+# survives, and anything else becomes "?" rather than crashing the export.
+_ASCII = str.maketrans({"—": "-", "–": "-", "‘": "'", "’": "'",
+                        "“": '"', "”": '"', "…": "...", " ": " ",
+                        "•": "-", "\t": "    "})
+
+
+def _t(text: str) -> str:
+    return str(text).translate(_ASCII).encode("latin-1", "replace").decode("latin-1")
+
+
+def attack_url(technique_id: str) -> str:
     return "https://attack.mitre.org/techniques/" + technique_id.replace(".", "/") + "/"
 
 
-def _fence(text: str) -> str:
-    """A code fence longer than any backtick run inside the text."""
-    longest, run = 0, 0
-    for ch in text:
-        run = run + 1 if ch == "`" else 0
-        longest = max(longest, run)
-    return "`" * max(3, longest + 1)
-
-
-def _code(text: str, lang: str = "log") -> str:
-    f = _fence(text)
-    return f"{f}{lang}\n{text.rstrip()}\n{f}"
-
-
-def _cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
-
-
-def build_report(result: dict, log: str, source: str | None = None,
-                 generated: datetime | None = None) -> str:
-    """Render an AnalyzeResponse (as JSON) plus the analysed log as Markdown."""
+def report_blocks(result: dict, log: str, source: str | None = None,
+                  generated: datetime | None = None) -> list[tuple]:
+    """The report's content, in order, as (kind, ...) tuples."""
     a, pre = result["analysis"], result["prefilter"]
     when = (generated or datetime.now(timezone.utc).astimezone()).strftime("%Y-%m-%d %H:%M:%S %Z")
-    out: list[str] = []
-    add = out.append
+    b: list[tuple] = []
 
-    add("# Incident Report")
-    add("")
-    add(f"- **Generated:** {when}")
+    meta = [("Generated", when)]
     if source:
-        add(f"- **Log source:** {source}")
-    add(f"- **Model:** `{result['model']}` · prompt `{result['prompt_version']}`")
-    add(f"- **Analysis time:** {result['latency_ms'] / 1000:.1f} s")
-    add("")
+        meta.append(("Log source", source))
+    meta += [("Model", f"{result['model']} (prompt {result['prompt_version']})"),
+             ("Analysis time", f"{result['latency_ms'] / 1000:.1f} s")]
+    b.append(("title", "Incident Report"))
+    b.append(("meta", meta))
 
-    add("## Assessment")
-    add("")
-    add("| Verdict | Severity | Confidence | Attack type |")
-    add("|---|---|---|---|")
-    add(f"| {a['verdict']} | {a['severity']} | {a['confidence']:.0%} | {_cell(a['attack_type'])} |")
-    add("")
+    b.append(("h2", "Assessment"))
+    b.append(("table", ["Verdict", "Severity", "Confidence", "Attack type"],
+              [[a["verdict"], a["severity"], f"{a['confidence']:.0%}", a["attack_type"]]]))
     tid = a["mitre"].get("technique_id")
     if tid:
         name = a["mitre"].get("technique_name") or ""
-        add(f"**MITRE ATT&CK:** [{tid} {name}".rstrip() + f"]({_attack_url(tid)})")
-        add("")
+        b.append(("link", f"MITRE ATT&CK: {tid} {name}".rstrip(), attack_url(tid)))
     if pre.get("applied_floor"):
-        add("> The rule layer raised the model's assessment. The model on its own "
-            "rated this lower; the rules are never lowered to match it.")
-        add("")
+        b.append(("note", "The rule layer raised the model's assessment. The model on its own "
+                          "rated this lower; the rules are never lowered to match it."))
 
-    add("## Summary")
-    add("")
-    add(a["summary"])
-    add("")
+    b.append(("h2", "Summary"))
+    b.append(("p", a["summary"]))
 
     ind = {k: v for k, v in a["indicators"].items() if v}
     if ind:
-        add("## Indicators of compromise")
-        add("")
-        add("| Type | Values |")
-        add("|---|---|")
-        for k, v in ind.items():
-            add(f"| {INDICATOR_LABELS.get(k, k)} | {_cell(', '.join(v))} |")
-        add("")
+        b.append(("h2", "Indicators of compromise"))
+        b.append(("table", ["Type", "Values"],
+                  [[INDICATOR_LABELS.get(k, k), ", ".join(v)] for k, v in ind.items()]))
 
     if a["supporting_lines"]:
-        add("## Evidence")
-        add("")
-        add(_code("\n".join(a["supporting_lines"])))
-        add("")
+        b.append(("h2", "Evidence"))
+        b.append(("code", "\n".join(a["supporting_lines"])))
 
-    add("## Rule layer")
-    add("")
-    add(f"{pre['events_parsed']} events parsed · severity floor **{pre['severity_floor']}**")
-    add("")
+    b.append(("h2", "Rule layer"))
+    b.append(("p", f"{pre['events_parsed']} events parsed, severity floor: {pre['severity_floor']}"))
     if pre["clean"]:
-        add("No rule fired. The rules are narrow, so this is not a benign verdict on its own.")
+        b.append(("p", "No rule fired. The rules are narrow, so this is not a benign verdict on its own."))
     else:
-        add("| Rule | Severity | Technique | Detail |")
-        add("|---|---|---|---|")
-        for s in pre["signals"]:
-            add(f"| {_cell(s['rule_id'])} {_cell(s['name'])} | {s['severity']} | "
-                f"{s.get('technique_id') or ''} | {_cell(s['detail'])} |")
-    add("")
+        b.append(("table", ["Rule", "Severity", "Technique", "Detail"],
+                  [[f"{s['rule_id']} {s['name']}", s["severity"], s.get("technique_id") or "",
+                    s["detail"]] for s in pre["signals"]]))
 
-    add("## Recommended actions")
-    add("")
+    b.append(("h2", "Recommended actions"))
     if a["recommendations"]:
-        out.extend(f"- [ ] {r}" for r in a["recommendations"])
+        b.append(("checklist", list(a["recommendations"])))
     else:
-        add("None given.")
-    add("")
+        b.append(("p", "None given."))
 
-    add("## Appendix: analysed log")
-    add("")
-    add(_code(log))
-    add("")
-    return "\n".join(out)
+    b.append(("h2", "Appendix: analysed log"))
+    b.append(("code", log.rstrip()))
+    return b
+
+
+class _PDF(FPDF):
+    def footer(self):
+        self.set_y(-12)
+        self.set_font("Helvetica", size=8)
+        self.set_text_color(120, 120, 120)
+        self.cell(0, 6, f"Security Log Analyzer - incident report - page {self.page_no()}/{{nb}}",
+                  align="C")
+
+
+_COL_WIDTHS = {"Verdict": (1.2, 1, 1, 3), "Type": (1, 3), "Rule": (3, 1.2, 1.3, 4)}
+
+
+def build_pdf(result: dict, log: str, source: str | None = None,
+              generated: datetime | None = None) -> bytes:
+    """Render an AnalyzeResponse (as JSON) plus the analysed log as PDF bytes."""
+    pdf = _PDF(format="A4")
+    pdf.set_title("Incident Report")
+    pdf.set_creator("ai-log-analyzer-soc")
+    pdf.set_auto_page_break(True, margin=18)
+    pdf.add_page()
+    nl = {"new_x": XPos.LMARGIN, "new_y": YPos.NEXT}
+    severity = result["analysis"]["severity"]
+
+    for block in report_blocks(result, log, source, generated):
+        kind = block[0]
+        pdf.set_text_color(20, 20, 20)
+        if kind == "title":
+            pdf.set_font("Helvetica", "B", 20)
+            pdf.cell(0, 11, _t(block[1]), **nl)
+            r, g, bl = SEVERITY_RGB.get(severity, (0, 0, 0))
+            pdf.set_draw_color(r, g, bl)
+            pdf.set_line_width(1.2)
+            pdf.line(pdf.l_margin, pdf.get_y() + 1, pdf.w - pdf.r_margin, pdf.get_y() + 1)
+            pdf.set_line_width(0.2)
+            pdf.ln(4)
+        elif kind == "meta":
+            for k, v in block[1]:
+                pdf.set_font("Helvetica", "B", 9)
+                pdf.cell(32, 5, _t(k))
+                pdf.set_font("Helvetica", size=9)
+                pdf.multi_cell(0, 5, _t(v), align="L", **nl)
+        elif kind == "h2":
+            pdf.ln(4)
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.cell(0, 8, _t(block[1]), **nl)
+        elif kind == "p":
+            pdf.set_font("Helvetica", size=10)
+            pdf.multi_cell(0, 5.5, _t(block[1]), align="L", **nl)
+        elif kind == "note":
+            pdf.set_font("Helvetica", "I", 9.5)
+            pdf.set_fill_color(254, 243, 199)
+            pdf.multi_cell(0, 5.5, _t(block[1]), fill=True, padding=2, align="L", **nl)
+        elif kind == "link":
+            pdf.ln(1)
+            pdf.set_font("Helvetica", "U", 10)
+            pdf.set_text_color(29, 78, 216)
+            pdf.cell(0, 6, _t(block[1]), link=block[2], **nl)
+        elif kind == "table":
+            headers, rows = block[1], block[2]
+            pdf.set_font("Helvetica", size=9)
+            pdf.set_draw_color(200, 200, 200)
+            with pdf.table(col_widths=_COL_WIDTHS.get(headers[0]), text_align="LEFT", line_height=5.5,
+                           headings_style=FontFace(emphasis="BOLD", fill_color=(243, 244, 246)),
+                           padding=1.5) as table:
+                head = table.row()
+                for h in headers:
+                    head.cell(_t(h))
+                for cells in rows:
+                    row = table.row()
+                    for c in cells:
+                        row.cell(_t(c))
+        elif kind == "code":
+            pdf.set_font("Courier", size=8)
+            pdf.set_fill_color(243, 244, 246)
+            pdf.multi_cell(0, 4.2, _t(block[1]), fill=True, padding=2, wrapmode="CHAR", **nl)
+        elif kind == "checklist":
+            pdf.set_font("Helvetica", size=10)
+            for item in block[1]:
+                pdf.set_x(pdf.l_margin)
+                y = pdf.get_y()
+                pdf.rect(pdf.l_margin + 1, y + 1.3, 3, 3)
+                pdf.set_x(pdf.l_margin + 7)
+                pdf.multi_cell(0, 5.5, _t(item), align="L", **nl)
+                pdf.ln(0.5)
+
+    return bytes(pdf.output())

@@ -1,5 +1,6 @@
-"""Incident report rendering. Driven by the real /analyze response shape (model
-stubbed), so a field rename in the API breaks the report here first."""
+"""Incident report. Driven by the real /analyze response shape (model stubbed),
+so a field rename in the API breaks the report here first. Content is checked
+on the blocks; the PDF is checked to render, including awkward input."""
 from datetime import datetime, timezone
 
 import pytest
@@ -7,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app import llm
 from app.main import app
-from app.report import build_report
+from app.report import build_pdf, report_blocks
 
 from .test_api import STUB
 
@@ -27,48 +28,55 @@ def result(monkeypatch):
     return r.json()
 
 
+def by_kind(blocks, kind):
+    return [b for b in blocks if b[0] == kind]
+
+
 def test_report_has_every_section(result):
-    md = build_report(result, LOG, "auth.log", generated=WHEN)
-    for heading in ("# Incident Report", "## Assessment", "## Summary",
-                    "## Indicators of compromise", "## Evidence", "## Rule layer",
-                    "## Recommended actions", "## Appendix: analysed log"):
-        assert heading in md
-    assert "2026-12-01 09:30:00 UTC" in md
-    assert "auth.log" in md
-    assert "1.2 s" in md
+    blocks = report_blocks(result, LOG, "auth.log", generated=WHEN)
+    assert [b[1] for b in by_kind(blocks, "h2")] == [
+        "Assessment", "Summary", "Indicators of compromise", "Evidence",
+        "Rule layer", "Recommended actions", "Appendix: analysed log"]
+    meta = dict(by_kind(blocks, "meta")[0][1])
+    assert meta["Generated"] == "2026-12-01 09:30:00 UTC"
+    assert meta["Log source"] == "auth.log"
+    assert meta["Analysis time"] == "1.2 s"
 
 
 def test_report_carries_the_assessment(result):
-    md = build_report(result, LOG, generated=WHEN)
-    assert "| malicious | high | 90% | SSH brute force |" in md
-    assert "[T1110 Brute Force](https://attack.mitre.org/techniques/T1110/)" in md
-    assert STUB.summary in md
-    assert "| IP addresses | 102.54.12.21 |" in md
-    assert "- [ ] Block 102.54.12.21 at the perimeter." in md
-    assert "Failed password for invalid user admin" in md
+    blocks = report_blocks(result, LOG, generated=WHEN)
+    tables = by_kind(blocks, "table")
+    assert tables[0][2] == [["malicious", "high", "90%", "SSH brute force"]]
+    assert ("link", "MITRE ATT&CK: T1110 Brute Force",
+            "https://attack.mitre.org/techniques/T1110/") in blocks
+    assert ("p", STUB.summary) in blocks
+    assert ["IP addresses", "102.54.12.21"] in tables[1][2]
+    assert ("checklist", ["Block 102.54.12.21 at the perimeter."]) in blocks
+    assert ("code", LOG.rstrip()) in blocks
 
 
 def test_report_includes_fired_rules(result):
     assert not result["prefilter"]["clean"]
-    md = build_report(result, LOG, generated=WHEN)
-    for s in result["prefilter"]["signals"]:
-        assert s["rule_id"] in md
+    rules = by_kind(report_blocks(result, LOG, generated=WHEN), "table")[-1][2]
+    assert {r[0].split()[0] for r in rules} == {s["rule_id"] for s in result["prefilter"]["signals"]}
 
 
 def test_report_does_not_call_silent_rules_benign(result):
     result["prefilter"].update(clean=True, signals=[])
-    md = build_report(result, LOG, generated=WHEN)
-    assert "No rule fired" in md
-    assert "not a benign verdict" in md
+    text = " ".join(b[1] for b in report_blocks(result, LOG, generated=WHEN) if b[0] == "p")
+    assert "No rule fired" in text and "not a benign verdict" in text
 
 
-def test_backticks_in_the_log_cannot_break_the_appendix(result):
-    log = "evil ``` line\nnext"
-    md = build_report(result, log, generated=WHEN)
-    assert "````log\nevil ``` line\nnext\n````" in md
+def test_pdf_renders(result):
+    pdf = build_pdf(result, LOG, "auth.log", generated=WHEN)
+    assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
 
 
-def test_pipes_cannot_break_tables(result):
-    result["analysis"]["attack_type"] = "a|b"
-    md = build_report(result, LOG, generated=WHEN)
-    assert "a\\|b" in md
+def test_pdf_survives_awkward_input(result):
+    """Non-Latin text, a 2,000-character unbroken line and a long log must not
+    crash the export: an analyst cannot download a report that throws."""
+    result["analysis"]["summary"] = "Brute force — “admin” আক্রমণ \U0001f6a8"
+    result["prefilter"]["applied_floor"] = True
+    log = "x" * 2000 + "\n" + "| ` \t é\n" * 400
+    pdf = build_pdf(result, log, generated=WHEN)
+    assert pdf.startswith(b"%PDF-")
