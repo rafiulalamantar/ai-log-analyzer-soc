@@ -38,8 +38,9 @@ Ollama, and it runs on the same machine.
 | Deterministic pre-filter (8 rules, severity floor) | done |
 | Log corpus | 6 dev + 29 held-out samples, labelled |
 | Evaluation harness | done (`scripts/evaluate.py`) |
-| Test suite | 109 tests, runs without Ollama |
+| Test suite | 115 tests, runs without Ollama |
 | Streamlit dashboard | done |
+| Incident report (Markdown download) | done |
 | n8n triage workflow | done |
 
 ## Setup
@@ -138,6 +139,8 @@ Opens at http://localhost:8501. Point it at another API with `SOC_API=http://hos
 - **Full analysis** calls `/analyze` (~15–30s): verdict, severity, MITRE link,
   evidence lines, indicators, recommendations, and the rule signals beside them.
   A banner shows when the rules raised the model's severity.
+- **Download incident report:** after a full analysis, saves the result as a
+  Markdown file (`incident-<date>-<time>.md`), described below.
 - **Against the label:** for corpus samples, the result is scored the same way
   `scripts/evaluate.py` scores it. On `samples/` that is agreement with the dev
   set the detector was written against, not accuracy; the page says so.
@@ -145,10 +148,36 @@ Opens at http://localhost:8501. Point it at another API with `SOC_API=http://hos
 The sidebar shows engine state from `/healthz`; with Ollama down, rules-only
 still works and full analysis is disabled.
 
-The dashboard calls the API over HTTP rather than importing `app`, so it shows
-exactly what any other client gets. `tests/test_dashboard.py` routes those calls
+The dashboard gets every result from the API over HTTP, so it shows exactly what
+any other client gets. The only code it imports from `app` is the report
+renderer, which formats a response it already has and makes no model call. `tests/test_dashboard.py` routes those calls
 into the in-process API (model stubbed), so a mismatch between the API's
 response shape and what the dashboard reads fails the suite.
+
+### Incident report
+
+`app/report.py` turns one `/analyze` response into a Markdown report:
+
+| Section | Contents |
+|---|---|
+| Header | time generated, log source, model, prompt version, analysis time |
+| Assessment | verdict, severity, confidence, attack type, MITRE ATT&CK link; a note if the rules raised the severity |
+| Summary | the model's explanation |
+| Indicators of compromise | IPs, users, hosts, processes, files |
+| Evidence | the log lines the verdict rests on |
+| Rule layer | each rule that fired, with severity, technique and detail; or a note that no rule fired, which is not a benign verdict |
+| Recommended actions | a checklist |
+| Appendix | the full analysed log |
+
+Other clients can produce the same report from a saved response:
+
+```python
+from app.report import build_report
+markdown = build_report(response_json, log_text, source="auth.log")
+```
+
+Markdown opens in any editor and renders on GitHub. To get a PDF, open the
+file in a Markdown viewer and print it.
 
 ## Run with Docker
 
@@ -224,7 +253,7 @@ finished, which is what paces the shipper.
 .venv/bin/python -m pytest tests/ -q
 ```
 
-109 tests, no Ollama and no network required — verify that claim with:
+115 tests, no Ollama and no network required — verify that claim with:
 
 ```bash
 OLLAMA_HOST=http://localhost:9 .venv/bin/python -m pytest tests/ -q
@@ -254,12 +283,13 @@ app/
   config.py            environment-driven settings
   mitre.py             curated ATT&CK catalogue for log analysis
   prefilter.py         deterministic rules + severity floor
+  report.py            renders an /analyze result as a Markdown incident report
   prompts/
     analyze_v1.txt     v1: plain instructions (kept for comparison)
     analyze_v2.txt     v2: escalation rules + few-shot (default)
     analyze_v3.txt     v3: v2 plus a failure threshold; measured worse, kept as evidence
 dashboard/
-  app.py               Streamlit UI; talks to the API over HTTP
+  app.py               Streamlit UI; talks to the API over HTTP, offers the report
   client.py            API calls, corpus, label scoring (no Streamlit)
 data/samples/          dev corpus (detector written against these)
 data/holdout/          held-out corpus, 29 labelled samples
@@ -281,6 +311,7 @@ tests/
   test_prefilter.py    every rule, both directions
   test_corpus.py       label integrity: unscoreable labels fail the build
   test_dashboard.py    dashboard client and AppTest runs against the in-process API
+  test_report.py       incident report sections, escaping of log text
   test_n8n.py          workflow wiring, and API fields it reads vs the response models
 ```
 
