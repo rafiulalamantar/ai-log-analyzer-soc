@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import client  # noqa: E402
-from app.report import build_report  # noqa: E402
+from app.report import build_pdf  # noqa: E402
 
 st.set_page_config(page_title="SOC Log Analyzer", page_icon="🛡️", layout="wide")
 
@@ -207,8 +207,8 @@ st.caption(f"`{result['model']}` · prompt `{result['prompt_version']}`")
 
 st.download_button(
     "Download incident report",
-    build_report(result, log_text, source_hint),
-    file_name=f"incident-{datetime.now():%Y%m%d-%H%M%S}.md",
-    mime="text/markdown",
+    build_pdf(result, log_text, source_hint),
+    file_name=f"incident-{datetime.now():%Y%m%d-%H%M%S}.pdf",
+    mime="application/pdf",
     icon="📄",
 )
