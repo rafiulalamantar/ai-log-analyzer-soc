@@ -8,7 +8,9 @@ Inference runs on your own machine via Ollama, so log data never leaves the host
 
 Implements the full build plan: the FastAPI + Ollama core with structured output,
 the deterministic pre-filter, the Streamlit dashboard, the evaluation harness and
-the n8n triage workflow.
+the n8n triage workflow. Every model answer is then checked against the log it
+was given and recorded in a tamper-evident audit log (see
+[Verification](#verification-did-this-log-reach-the-model)).
 
 To cite it, use the archived release on Zenodo: Antar, R. A., & Islam, M. Z. (2026). *AI-Powered
 Incident Response and Security Log Analysis System*. Zenodo.
@@ -19,13 +21,22 @@ See the project report (`1791647043721_AI.docx`) for the full design.
 
 ## Architecture
 
-![System architecture: three clients call one FastAPI backend, which runs the rules, then a local Llama 3.1 model through Ollama](docs/architecture.svg)
+![System architecture: three clients call one FastAPI backend, which runs the rules, then a local Llama 3.1 model through Ollama, then checks the answer against the log and records it in a hash-chained audit log](docs/architecture.svg)
 
 The dashboard, n8n and the shell scripts all call the same API, so they get
 identical results. The evaluation harness (`scripts/evaluate.py`) imports the
-same rule and model code directly instead of going over HTTP. `/prefilter` stops
-after the rules (step 1); `/analyze` runs all five steps, then checks the
-model's answer against the log and records it (see [Verification](#verification-did-this-log-reach-the-model)). Only step 3 needs
+same rule and model code directly instead of going over HTTP.
+
+| Step | What happens | Code |
+|---|---|---|
+| 1 | Rule layer: 8 deterministic rules set a severity floor | `app/prefilter.py` |
+| 2 | Build the prompt: the log (up to `MAX_LOG_CHARS`) and the 39-technique ATT&CK list | `app/llm.py`, `app/mitre.py` |
+| 3 | Call the model through Ollama, with a fixed seed and context window | `app/llm.py` |
+| 4 | Validate the JSON against the schema; repair or drop unknown technique IDs | `app/models.py`, `app/mitre.py` |
+| 5 | Apply the severity floor: the rules raise the model's verdict, never lower it | `app/prefilter.py` |
+| 6 | Verify and record: check the model's evidence against the log, keep Ollama's receipt, write a hash-chained audit record | `app/grounding.py`, `app/verify.py`, `app/audit.py` |
+
+`/prefilter` stops after step 1; `/analyze` runs all six. Only step 3 needs
 Ollama, and it runs on the same machine.
 
 ## Status
@@ -130,12 +141,12 @@ Response shape:
     "recommendations": ["Block 102.54.12.21 at the perimeter."],
     "supporting_lines": ["Failed password for invalid user admin..."]
   },
+  "prefilter": {"events_parsed": 1, "signals": [], "severity_floor": "info", "clean": true, "applied_floor": false},
   "model": "llama3.1:8b",
-  "prompt_version": "analyze_v1",
+  "prompt_version": "analyze_v2",
   "latency_ms": 4120,
   "request_id": "260203a4f62c4a2c919fe3f4df902dbc",
-  "verification": {"status": "verified", "warnings": [], "fingerprint": {...},
-                   "receipt": {...}, "grounding": {...}, "cross_check": {...}, "audit": {...}}
+  "verification": {"status": "verified", "warnings": [], "...": "see Verification below"}
 }
 ```
 
@@ -155,6 +166,41 @@ evidence for the analyst and for review.
 | | Ollama's own receipt: the model that answered and its weights digest, tokens read and written, timings, seed, and hashes of the prompt and the raw reply | `app/llm.py` |
 | Is the answer about this log? | Every quoted line and every indicator is matched against the text the model saw: `exact`, `partial` or `not_found` | `app/grounding.py` |
 | Do the two layers agree? | The model's own verdict, severity and technique (taken before the rule floor) against the techniques the rules found | `app/verify.py` |
+
+A real `verification` block, from a live run on
+`data/holdout/imap_brute_success.log` (hashes shortened, and only the first
+quote and indicator of each list shown):
+
+```json
+{
+  "status": "verified",
+  "warnings": [],
+  "fingerprint": {
+    "log_sha256": "5b3a5849ab5f...", "sent_sha256": "5b3a5849ab5f...",
+    "chars_total": 687, "chars_sent": 687, "lines_total": 5, "lines_sent": 5,
+    "truncated": false
+  },
+  "receipt": {
+    "model_requested": "llama3.1:8b", "model_reported": "llama3.1:8b",
+    "model_digest": "46e0c10c039e...", "created_at": "2026-12-05T13:40:42.817903Z",
+    "prompt_tokens": 2009, "output_tokens": 502,
+    "total_duration_ms": 38917, "load_duration_ms": 3075,
+    "num_ctx": 8192, "temperature": 0.1, "seed": 42,
+    "prompt_sha256": "73b9f07ea8f6...", "output_sha256": "c237003c1d3c..."
+  },
+  "grounding": {
+    "status": "grounded", "score": 1.0,
+    "quotes_found": 5, "quotes_total": 5, "indicators_found": 4, "indicators_total": 4,
+    "quotes": [{"text": "Oct  9 02:11:04 mail01 dovecot: imap-login: Disconnected (au...", "status": "exact"}],
+    "indicators": [{"type": "ips", "value": "45.83.91.12", "found": true}]
+  },
+  "cross_check": {
+    "model_verdict": "suspicious", "model_severity": "medium", "model_technique": "T1110",
+    "rule_techniques": ["T1110"], "technique_agreement": "agree", "rules_raised": true
+  },
+  "audit": {"request_id": "260203a4f62c4a2c919fe3f4df902dbc", "seq": 1, "hash": "f689f962834b..."}
+}
+```
 
 Any problem becomes a plain-language warning, and the result is `verified` only
 when there are none. Warnings cover: a truncated log, a different model
@@ -211,9 +257,14 @@ Opens at http://localhost:8501. Point it at another API with `SOC_API=http://hos
 - **Rules only** calls `/prefilter`: under a millisecond, no model. When no rule
   fires it says so rather than calling the log benign, since 8 narrow rules
   cannot vouch for a log.
-- **Full analysis** calls `/analyze` (~15–30s): verdict, severity, MITRE link,
+- **Full analysis** calls `/analyze` (~15–40s): verdict, severity, MITRE link,
   evidence lines, indicators, recommendations, and the rule signals beside them.
   A banner shows when the rules raised the model's severity.
+- **Verification panel:** under the indicators, "✅ Verified against the log"
+  or "⚠️ Verification: n to check". It lists each quoted line and indicator
+  with ✅ or ❌, the log's hash, how much of it was sent, the model and tokens
+  Ollama reported, and the audit record number. It opens by itself when there
+  is something to check.
 - **Download incident report:** after a full analysis, saves the result as a
   PDF (`incident-<date>-<time>.pdf`), described below.
 - **Against the label:** for corpus samples, the result is scored the same way
@@ -236,13 +287,14 @@ response shape and what the dashboard reads fails the suite.
 
 | Section | Contents |
 |---|---|
-| Header | time generated, log source, model, prompt version, analysis time; the rule under the title takes the severity's colour |
+| Header | time generated, log source, request ID, model, prompt version, analysis time; the rule under the title takes the severity's colour |
 | Assessment | verdict, severity, confidence, attack type, MITRE ATT&CK link; a note if the rules raised the severity |
 | Summary | the model's explanation |
 | Indicators of compromise | IPs, users, hosts, processes, files |
 | Evidence | the log lines the verdict rests on |
 | Rule layer | each rule that fired, with severity, technique and detail; or a note that no rule fired, which is not a benign verdict |
 | Recommended actions | a checklist |
+| Verification | verified or the warnings; each quoted line and indicator marked found or NOT FOUND; log hash, model and digest, tokens, seed, prompt and reply hashes, rules-vs-model, audit record |
 | Appendix | the full analysed log |
 
 Other clients can produce the same report from a saved response:
@@ -266,12 +318,12 @@ the CPU and be much slower.
 ```bash
 ollama list                     # Ollama running on the host, llama3.1:8b pulled
 docker compose up --build       # API :8000, dashboard :8501, n8n :5678
-docker compose down             # stop (n8n's data survives in a volume)
+docker compose down             # stop (n8n's data and the audit log survive in volumes)
 ```
 
 | Service | URL | Notes |
 |---|---|---|
-| `api` | http://localhost:8000/docs | reaches host Ollama at `host.docker.internal:11434` |
+| `api` | http://localhost:8000/docs | reaches host Ollama at `host.docker.internal:11434`; audit log in the `audit_data` volume |
 | `dashboard` | http://localhost:8501 | talks to the API at `http://api:8000` |
 | `n8n` | http://localhost:5678 | official `n8nio/n8n:2.42.7` image; workflow imported and published on start |
 
@@ -301,6 +353,10 @@ webhook ─► Prepare ─┬─► /prefilter ─► high/critical? ─► rule
                           │ (fails)                  └─► reply to caller
                           └─► error record ─► incidents.jsonl, reply 502
 ```
+
+Each incident record carries the `request_id`, so it can be traced to its
+audit record (`GET /audit/<request_id>`), plus the verification status and
+any warnings.
 
 **Every log goes to the model, not only the ones the rules flag.** On the
 held-out set the rules catch a third of the attacks, so screening with them
@@ -343,12 +399,16 @@ Two layers of coverage:
   `tests/helpers.py`), covering request validation, the 503/502 error paths,
   verification and the audit trail. Each test gets its own empty audit log
   (`tests/conftest.py`).
-- `tests/test_llm.py` drives the **real** `llm.analyze` through
+- `tests/test_llm.py` and `tests/test_verification.py` drive the **real**
+  Ollama client (`llm.generate`, and `llm.analyze` which wraps it) through
   `httpx.MockTransport` with recorded Ollama response bodies in
-  `tests/fixtures/`, so the parse -> validate -> `mitre.normalize` chain is
-  covered without a server. That includes the observed failure modes: prose
-  instead of JSON, a schema violation, an invented technique ID, and a
-  technique name the catalogue has to correct.
+  `tests/fixtures/`, so the parse -> validate -> `mitre.normalize` chain and
+  the receipt are covered without a server. That includes the observed failure
+  modes: prose instead of JSON, a schema violation, an invented technique ID,
+  and a technique name the catalogue has to correct.
+- `tests/test_verification.py` also feeds the grounding check invented lines
+  and IPs, and edits and deletes stored audit records to show the hash chain
+  catches it.
 
 What the suite does *not* measure is model accuracy — it never consults the
 model. That is what `scripts/evaluate.py` is for.
@@ -377,6 +437,8 @@ dashboard/
 data/samples/          dev corpus (detector written against these)
 data/holdout/          held-out corpus, 29 labelled samples
 data/eval/             evaluation output, per dataset
+data/audit/            audit.db, written by the API (not in git)
+docs/architecture.svg  the diagram above
 scripts/evaluate.py    scores rules / model / combined against the labels
 scripts/smoke.sh       end-to-end check against a running API
 scripts/ship_logs.py   sends log files to the n8n workflow (stands in for a collector)
@@ -386,7 +448,8 @@ n8n/
   soc_triage.json      the triage workflow
   start.sh             imports, publishes and starts it
 tests/
-  helpers.py           MockTransport plumbing shared by the test modules
+  conftest.py          gives every test its own empty audit log
+  helpers.py           MockTransport plumbing and model stubs shared by the test modules
   fixtures/            recorded Ollama response bodies
   test_api.py          routes, including /healthz
   test_llm.py          the real Ollama call path
@@ -417,6 +480,12 @@ something different from a score on logs you did not:
 
 Precision and recall below are over attack-vs-benign — the decision an analyst
 acts on. FP counts benign samples reported as an attack.
+
+When a prompt version runs, the output file also gets a **Grounding** table:
+how many of the model's quoted lines and indicators were found in the logs, how
+many samples were fully grounded or ungrounded, and every quoted line that was
+not found. The tables below predate it, and were measured before the fixed seed
+and explicit context window; re-run before comparing new figures with them.
 
 **Dev set** (6 samples):
 
@@ -546,6 +615,7 @@ these figures defensible.
 
 - The prompt is versioned on disk and echoed in every response, so results stay
   traceable to the prompt that produced them — needed for the Phase 5 evaluation.
+  The audit record goes further: it keeps the hash of the exact prompt sent.
 - Technique *names* are looked up in `app/mitre.py`, never taken from the model,
   and an ID outside the catalogue is dropped rather than shown: a wrong
   technique misleads an analyst more than a missing one does.

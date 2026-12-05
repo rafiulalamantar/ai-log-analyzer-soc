@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 624" width="1000" height="624" role="img" aria-label="System architecture: three clients call one FastAPI backend, which runs the rules, then a local Llama 3.1 model through Ollama">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 712" width="1000" height="712" role="img" aria-label="System architecture: three clients call one FastAPI backend, which runs the rules, then a local Llama 3.1 model through Ollama, then checks the answer against the log and records it in a hash-chained audit log">
   <title>System architecture</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -21,13 +21,13 @@
     </style>
   </defs>
 
-  <rect width="1000" height="624" fill="#ffffff"/>
+  <rect width="1000" height="712" fill="#ffffff"/>
 
   <text class="title" x="24" y="38">System architecture</text>
-  <text class="sub" x="24" y="62">Three clients share one API. The rules run first, then a local Llama 3.1 model; the rules can raise the model's verdict but never lower it.</text>
+  <text class="sub" x="24" y="62">Three clients share one API. Rules first, then a local Llama 3.1 model; then every answer is checked against the log and audited.</text>
 
   <!-- Local machine boundary -->
-  <rect x="16" y="82" width="968" height="524" rx="12" fill="none" stroke="#0969da" stroke-width="1.25" stroke-dasharray="6 5"/>
+  <rect x="16" y="82" width="968" height="612" rx="12" fill="none" stroke="#0969da" stroke-width="1.25" stroke-dasharray="6 5"/>
   <text class="note" x="32" y="102" style="fill:#0969da;font-weight:600">One machine: no log leaves the host</text>
 
   <!-- Clients -->
@@ -63,7 +63,7 @@
   <path class="edge" d="M155 430V464" marker-end="url(#arrow)"/>
 
   <!-- FastAPI container -->
-  <rect class="box" x="324" y="112" width="400" height="452" rx="10"/>
+  <rect class="box" x="324" y="112" width="400" height="530" rx="10"/>
   <text class="name" x="344" y="140">FastAPI backend · port 8000</text>
   <text class="line" x="344" y="160">GET /healthz · POST /prefilter · POST /analyze · /audit</text>
 
@@ -78,13 +78,13 @@
     <rect class="step" x="344" y="252" width="360" height="56" rx="8"/>
     <circle cx="368" cy="280" r="11" fill="#57606a"/><text class="num" x="368" y="284" text-anchor="middle">2</text>
     <text class="name" x="390" y="275">Build the prompt</text>
-    <text class="line" x="390" y="294">analyze_v2 prompt + 24-technique ATT&amp;CK list</text>
+    <text class="line" x="390" y="294">analyze_v2 prompt + 39-technique ATT&amp;CK list</text>
   </g>
   <g>
     <rect x="344" y="326" width="360" height="56" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
     <circle cx="368" cy="354" r="11" fill="#0969da"/><text class="num" x="368" y="358" text-anchor="middle">3</text>
     <text class="name" x="390" y="349">Call the model</text>
-    <text class="line" x="390" y="368">Llama 3.1 8B through Ollama · temperature 0.1 · seed 42</text>
+    <text class="line" x="390" y="368">Llama 3.1 8B via Ollama · temperature 0.1 · seed 42</text>
   </g>
   <g>
     <rect class="step" x="344" y="400" width="360" height="56" rx="8"/>
@@ -95,8 +95,14 @@
   <g>
     <rect class="step" x="344" y="474" width="360" height="56" rx="8"/>
     <circle cx="368" cy="502" r="11" fill="#57606a"/><text class="num" x="368" y="506" text-anchor="middle">5</text>
-    <text class="name" x="390" y="497">Floor, then verify</text>
-    <text class="line" x="390" y="516">rules raise, never lower · evidence checked · audited</text>
+    <text class="name" x="390" y="497">Apply the severity floor</text>
+    <text class="line" x="390" y="516">rules raise the model's verdict, never lower it</text>
+  </g>
+  <g>
+    <rect x="344" y="548" width="360" height="56" rx="8" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+    <circle cx="368" cy="576" r="11" fill="#1a7f37"/><text class="num" x="368" y="580" text-anchor="middle">6</text>
+    <text class="name" x="390" y="571">Verify and record</text>
+    <text class="line" x="390" y="590">quotes and IOCs found in the log? · Ollama receipt</text>
   </g>
 
   <!-- Step connectors -->
@@ -104,8 +110,9 @@
   <path class="edge" d="M524 308V324" marker-end="url(#arrow)"/>
   <path class="edge" d="M524 382V398" marker-end="url(#arrow)"/>
   <path class="edge" d="M524 456V472" marker-end="url(#arrow)"/>
+  <path class="edge" d="M524 530V546" marker-end="url(#arrow)"/>
   <text class="note" x="534" y="246">/prefilter returns here</text>
-  <text class="note" x="344" y="551">All five steps are tested without a running model.</text>
+  <text class="note" x="344" y="628">All six steps are tested without a running model.</text>
 
   <!-- Ollama -->
   <g>
@@ -119,15 +126,25 @@
 
   <!-- Output -->
   <g>
-    <rect class="box" x="756" y="440" width="216" height="140" rx="8"/>
-    <text class="name" x="772" y="466">Structured assessment</text>
-    <text class="line" x="772" y="486">verdict · severity · confidence</text>
-    <text class="line" x="772" y="504">MITRE technique</text>
-    <text class="line" x="772" y="522">indicators (IPs, users, hosts)</text>
-    <text class="line" x="772" y="540">recommended actions</text>
-    <text class="line" x="772" y="558">evidence lines</text>
+    <rect class="box" x="756" y="420" width="216" height="158" rx="8"/>
+    <text class="name" x="772" y="446">Structured assessment</text>
+    <text class="line" x="772" y="466">verdict · severity · confidence</text>
+    <text class="line" x="772" y="484">MITRE technique</text>
+    <text class="line" x="772" y="502">indicators (IPs, users, hosts)</text>
+    <text class="line" x="772" y="520">recommended actions</text>
+    <text class="line" x="772" y="538">evidence lines</text>
+    <text class="line" x="772" y="556">verification · request ID</text>
   </g>
-  <path class="edge" d="M704 502H754" marker-end="url(#arrow)"/>
+  <path class="edge" d="M704 566H738V500H754" marker-end="url(#arrow)"/>
+
+  <!-- Audit log -->
+  <g>
+    <rect x="756" y="596" width="216" height="84" rx="8" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+    <text class="name" x="772" y="622">Audit log · SQLite</text>
+    <text class="line" x="772" y="642" style="fill:#1f2328">hash-chained, one record a run</text>
+    <text class="line" x="772" y="660" style="fill:#1f2328">log hash only, never the log</text>
+  </g>
+  <path class="edge" d="M704 586H738V638H754" marker-end="url(#arrow)"/>
 
   <!-- Health check -->
   <g>
