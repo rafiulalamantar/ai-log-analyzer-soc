@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 from app import llm
 from app.main import app
 
+from .helpers import stub_generate
 from .test_api import STUB
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,7 +43,7 @@ def stub_model(monkeypatch):
     async def fake(log, source=None):
         return STUB.model_copy(deep=True), 100
 
-    monkeypatch.setattr(llm, "analyze", fake)
+    stub_generate(monkeypatch, fake)
 
 
 # --- client against the real API ------------------------------------------
@@ -151,3 +152,22 @@ def test_app_rules_only_does_not_call_silence_benign(dashboard):
     dashboard.selectbox[0].select("samples/benign_noise.log").run()
     next(b for b in dashboard.button if b.label == "Rules only").click().run()
     assert dashboard.metric[0].value == "— no rule fired"
+
+
+def test_app_full_analysis_shows_verification(dashboard):
+    next(b for b in dashboard.button if b.label == "Full analysis").click().run()
+    assert not dashboard.exception
+    panel = [e for e in dashboard.expander if "erif" in e.label]
+    assert len(panel) == 1
+    # The default sample contains every line and indicator STUB names.
+    assert panel[0].label == "✅ Verified against the log"
+
+
+def test_app_flags_evidence_missing_from_the_log(dashboard):
+    dashboard.radio[0].set_value("Paste text").run()
+    dashboard.text_area[0].input("Oct  9 09:17:44 web01 systemd[1]: Started Daily apt.").run()
+    next(b for b in dashboard.button if b.label == "Full analysis").click().run()
+    assert not dashboard.exception
+    panel = [e for e in dashboard.expander if "erif" in e.label]
+    assert panel[0].label.startswith("⚠️ Verification")
+    assert any("not in the log" in w.value for w in dashboard.warning)

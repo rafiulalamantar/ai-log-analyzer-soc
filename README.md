@@ -38,9 +38,10 @@ Ollama, and it runs on the same machine.
 | Deterministic pre-filter (8 rules, severity floor) | done |
 | Log corpus | 6 dev + 29 held-out samples, labelled |
 | Evaluation harness | done (`scripts/evaluate.py`) |
-| Test suite | 115 tests, runs without Ollama |
+| Test suite | 159 tests, runs without Ollama |
 | Streamlit dashboard | done |
 | Incident report (PDF download) | done |
+| Verification layer (grounding, Ollama receipt, hash-chained audit) | done |
 | n8n triage workflow | done |
 
 ## Setup
@@ -114,13 +115,70 @@ Response shape:
   },
   "model": "llama3.1:8b",
   "prompt_version": "analyze_v1",
-  "latency_ms": 4120
+  "latency_ms": 4120,
+  "request_id": "260203a4f62c4a2c919fe3f4df902dbc",
+  "verification": {"status": "verified", "warnings": [], "fingerprint": {...},
+                   "receipt": {...}, "grounding": {...}, "cross_check": {...}, "audit": {...}}
 }
 ```
 
 `response` is kept as a plain-text field so the API contract documented in the
 report (§4.1) still holds; `analysis` is the structured form that the dashboard,
 n8n and the evaluation harness all consume.
+
+## Verification: did this log reach the model?
+
+Every `/analyze` result carries a `verification` block that answers three
+questions about that one result. Nothing in it changes the verdict; it is
+evidence for the analyst and for review.
+
+| Question | Evidence | Where |
+|---|---|---|
+| Did this exact log reach the model? | SHA-256 of the log as received and of the part placed in the prompt; `truncated` if `MAX_LOG_CHARS` cut it | `app/verify.py` |
+| | Ollama's own receipt: the model that answered and its weights digest, tokens read and written, timings, seed, and hashes of the prompt and the raw reply | `app/llm.py` |
+| Is the answer about this log? | Every quoted line and every indicator is matched against the text the model saw: `exact`, `partial` or `not_found` | `app/grounding.py` |
+| Do the two layers agree? | The model's own verdict, severity and technique (taken before the rule floor) against the techniques the rules found | `app/verify.py` |
+
+Any problem becomes a plain-language warning, and the result is `verified` only
+when there are none. Warnings cover: a truncated log, a different model
+answering, no prompt tokens reported, a prompt that filled the context window
+(`LLM_NUM_CTX`, where Ollama would silently cut the prompt), quoted lines or
+indicators not in the log, an attack verdict with no evidence quoted, and the
+model naming a different technique from the rules.
+
+**What it does not prove.** Grounding shows the model's evidence exists in the
+log, not that the model read it correctly. In a live run on
+`holdout/imap_brute_success.log` the model quoted all five lines exactly (so
+the result is `verified`) yet summarised a successful login as "has not yet
+succeeded"; rule R001 caught it and raised the result to critical. That is the
+division of labour: verification ties the answer to the log, the rules and the
+labelled evaluation measure whether it is right.
+
+### Audit trail
+
+Each analysis is stored as one record in `data/audit/audit.db` (SQLite, set by
+`AUDIT_DB`): the log's hash, the receipt, the model's raw reply, the rule
+signals and the final verdict. **The log itself is not stored**; its hash is
+enough to find every analysis of it. Each record's hash covers the previous
+one, so editing or deleting a stored record breaks the chain from that point.
+
+```bash
+curl http://localhost:8000/audit/<request_id>            # one record
+curl http://localhost:8000/audit/chain                   # {"records": n, "ok": true, ...}
+curl -X POST http://localhost:8000/audit/lookup \
+  -H 'Content-Type: application/json' -d '{"log": "..."}'  # every analysis of this exact log
+```
+
+The chain makes tampering evident; it does not stop someone with write access
+from rebuilding the whole chain. Publishing the latest hash somewhere external
+would close that gap and is not done here.
+
+### Repeatable runs
+
+Requests are sent with `temperature 0.1` and a fixed `seed` (`LLM_SEED`, default
+42), so the same log, prompt and model give the same reply: two live runs of
+the sample above returned byte-identical output (same reply hash). The
+evaluation results in `data/eval/` were measured before the seed was set.
 
 ## Dashboard
 
@@ -256,7 +314,7 @@ finished, which is what paces the shipper.
 .venv/bin/python -m pytest tests/ -q
 ```
 
-115 tests, no Ollama and no network required — verify that claim with:
+159 tests, no Ollama and no network required — verify that claim with:
 
 ```bash
 OLLAMA_HOST=http://localhost:9 .venv/bin/python -m pytest tests/ -q
@@ -287,6 +345,9 @@ app/
   mitre.py             curated ATT&CK catalogue for log analysis
   prefilter.py         deterministic rules + severity floor
   report.py            renders an /analyze result as a PDF incident report
+  grounding.py         checks the model's quoted lines and indicators against the log
+  verify.py            fingerprint, rules-vs-model cross-check, verification warnings
+  audit.py             hash-chained audit log of every analysis
   prompts/
     analyze_v1.txt     v1: plain instructions (kept for comparison)
     analyze_v2.txt     v2: escalation rules + few-shot (default)
@@ -316,6 +377,7 @@ tests/
   test_dashboard.py    dashboard client and AppTest runs against the in-process API
   test_report.py       incident report sections; the PDF renders, even for awkward logs
   test_n8n.py          workflow wiring, and API fields it reads vs the response models
+  test_verification.py grounding, receipt, warnings, audit trail and tampering
 ```
 
 ## Evaluation

@@ -148,6 +148,49 @@ def render_label(verdict: str, severity: str, technique: str | None) -> None:
                    "here measures agreement, not accuracy.")
 
 
+QUOTE_MARK = {"exact": "✅ exact line", "partial": "✅ part of a line", "not_found": "❌ not in log"}
+
+
+def render_verification(result: dict) -> None:
+    """Is this answer tied to this log? See app/verify.py."""
+    v = result.get("verification")
+    if not v:
+        return
+    fp, r, g, x = v["fingerprint"], v["receipt"], v["grounding"], v["cross_check"]
+    title = ("✅ Verified against the log" if v["status"] == "verified"
+             else f"⚠️ Verification: {len(v['warnings'])} to check")
+    with st.expander(title, expanded=v["status"] != "verified"):
+        for w in v["warnings"]:
+            st.warning(w)
+        rows = [{"evidence": q["text"], "kind": "quoted line", "in the log": QUOTE_MARK[q["status"]]}
+                for q in g["quotes"]]
+        rows += [{"evidence": i["value"], "kind": i["type"],
+                  "in the log": "✅" if i["found"] else "❌ not in log"} for i in g["indicators"]]
+        if rows:
+            st.markdown(f"**Grounding** · {g['status']}"
+                        + (f" · {g['score']:.0%} found" if g["score"] is not None else ""))
+            st.dataframe(rows, hide_index=True, width="stretch")
+        else:
+            st.caption("The model gave no quoted lines or indicators to check.")
+
+        st.markdown("**Did this log reach the model?**")
+        sent = f"{fp['chars_sent']:,} / {fp['chars_total']:,} chars · {fp['lines_sent']} / {fp['lines_total']} lines"
+        st.table([
+            {"check": "Log SHA-256", "value": fp["log_sha256"]},
+            {"check": "Sent to model", "value": sent + (" · TRUNCATED" if fp["truncated"] else "")},
+            {"check": "Model that answered", "value": f"{r['model_reported'] or 'not reported'}"
+                                                      f"{' · ' + r['model_digest'][:19] if r['model_digest'] else ''}"},
+            {"check": "Tokens read / written",
+             "value": f"{r['prompt_tokens']} / {r['output_tokens']} (window {r['num_ctx']:,})"},
+            {"check": "Temperature · seed", "value": f"{r['temperature']} · {r['seed']}"},
+            {"check": "Rules vs model", "value": f"technique {x['technique_agreement'].replace('_', ' ')}; "
+                                                 f"model said {x['model_verdict']}/{x['model_severity']}"},
+        ])
+        a = v.get("audit")
+        st.caption(f"Request `{result['request_id']}` · audit record "
+                   + (f"#{a['seq']} `{a['hash'][:16]}…`" if a else "**not written**"))
+
+
 if mode == "rules":
     report = result
     floor = report["severity_floor"]
@@ -199,6 +242,7 @@ with main:
     if ind:
         st.markdown("**Indicators**")
         st.table([{"type": k, "values": ", ".join(v)} for k, v in ind.items()])
+    render_verification(result)
 with side:
     render_rules(report)
     render_label(a["verdict"], a["severity"], tid)
