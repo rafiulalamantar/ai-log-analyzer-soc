@@ -24,14 +24,15 @@ See the project report (`1791647043721_AI.docx`) for the full design.
 The dashboard, n8n and the shell scripts all call the same API, so they get
 identical results. The evaluation harness (`scripts/evaluate.py`) imports the
 same rule and model code directly instead of going over HTTP. `/prefilter` stops
-after the rules (step 1); `/analyze` runs all five steps. Only step 3 needs
+after the rules (step 1); `/analyze` runs all five steps, then checks the
+model's answer against the log and records it (see [Verification](#verification-did-this-log-reach-the-model)). Only step 3 needs
 Ollama, and it runs on the same machine.
 
 ## Status
 
 | Component | State |
 |---|---|
-| FastAPI backend (`/`, `/healthz`, `/analyze`) | done |
+| FastAPI backend (`/`, `/healthz`, `/prefilter`, `/analyze`, `/audit/*`) | done |
 | Ollama / Llama 3.1 integration | done |
 | Structured JSON assessment (severity, MITRE, IOCs) | done |
 | MITRE catalogue (constrains prompt, repairs output) | done |
@@ -82,6 +83,22 @@ cp .env.example .env    # adjust if your Ollama host or model differs
 
 - Interactive API docs: http://localhost:8000/docs
 - Readiness (checks Ollama *and* that the model is pulled): http://localhost:8000/healthz
+
+### Endpoints
+
+| Method | Path | What it does | Needs Ollama |
+|---|---|---|---|
+| GET | `/` | Liveness: `{"status": "running"}` | no |
+| GET | `/healthz` | Is Ollama up and the model pulled; prompt version and model weights digest | yes |
+| POST | `/prefilter` | The 8 deterministic rules alone, under a millisecond | no |
+| POST | `/analyze` | Rules, then the model, then verification; writes one audit record | yes |
+| GET | `/audit/{request_id}` | The stored audit record for one analysis | no |
+| GET | `/audit/chain` | Recomputes the hash chain: has any stored record been changed? | no |
+| POST | `/audit/lookup` | Every analysis of exactly this log, found by its hash (`{"log": "..."}`) | no |
+
+`/prefilter` and `/analyze` take `{"log": "...", "source": "optional hint"}`.
+`/analyze` returns 503 when Ollama is unreachable and 502 when the model's reply
+fails schema validation.
 
 ## Analyze a log
 
@@ -322,8 +339,10 @@ OLLAMA_HOST=http://localhost:9 .venv/bin/python -m pytest tests/ -q
 
 Two layers of coverage:
 
-- The `/analyze` route tests replace `llm.analyze` outright, covering request
-  validation and the 503/502 error paths.
+- The `/analyze` route tests replace `llm.generate` outright (see
+  `tests/helpers.py`), covering request validation, the 503/502 error paths,
+  verification and the audit trail. Each test gets its own empty audit log
+  (`tests/conftest.py`).
 - `tests/test_llm.py` drives the **real** `llm.analyze` through
   `httpx.MockTransport` with recorded Ollama response bodies in
   `tests/fixtures/`, so the parse -> validate -> `mitre.normalize` chain is
