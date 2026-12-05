@@ -65,7 +65,7 @@
   <!-- FastAPI container -->
   <rect class="box" x="324" y="112" width="400" height="452" rx="10"/>
   <text class="name" x="344" y="140">FastAPI backend · port 8000</text>
-  <text class="line" x="344" y="160">GET /healthz · POST /prefilter · POST /analyze</text>
+  <text class="line" x="344" y="160">GET /healthz · POST /prefilter · POST /analyze · /audit</text>
 
   <!-- Pipeline steps -->
   <g>
@@ -84,7 +84,7 @@
     <rect x="344" y="326" width="360" height="56" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
     <circle cx="368" cy="354" r="11" fill="#0969da"/><text class="num" x="368" y="358" text-anchor="middle">3</text>
     <text class="name" x="390" y="349">Call the model</text>
-    <text class="line" x="390" y="368">Llama 3.1 8B through Ollama · temperature 0.1</text>
+    <text class="line" x="390" y="368">Llama 3.1 8B through Ollama · temperature 0.1 · seed 42</text>
   </g>
   <g>
     <rect class="step" x="344" y="400" width="360" height="56" rx="8"/>
@@ -95,8 +95,8 @@
   <g>
     <rect class="step" x="344" y="474" width="360" height="56" rx="8"/>
     <circle cx="368" cy="502" r="11" fill="#57606a"/><text class="num" x="368" y="506" text-anchor="middle">5</text>
-    <text class="name" x="390" y="497">Apply the severity floor</text>
-    <text class="line" x="390" y="516">rules raise the model's verdict, never lower it</text>
+    <text class="name" x="390" y="497">Floor, then verify</text>
+    <text class="line" x="390" y="516">rules raise, never lower · evidence checked · audited</text>
   </g>
 
   <!-- Step connectors -->

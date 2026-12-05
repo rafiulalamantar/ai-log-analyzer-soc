@@ -52,6 +52,8 @@ def report_blocks(result: dict, log: str, source: str | None = None,
     meta = [("Generated", when)]
     if source:
         meta.append(("Log source", source))
+    if result.get("request_id"):
+        meta.append(("Request ID", result["request_id"]))
     meta += [("Model", f"{result['model']} (prompt {result['prompt_version']})"),
              ("Analysis time", f"{result['latency_ms'] / 1000:.1f} s")]
     b.append(("title", "Incident Report"))
@@ -96,8 +98,62 @@ def report_blocks(result: dict, log: str, source: str | None = None,
     else:
         b.append(("p", "None given."))
 
+    b += verification_blocks(result)
+
     b.append(("h2", "Appendix: analysed log"))
     b.append(("code", log.rstrip()))
+    return b
+
+
+QUOTE_STATUS = {"exact": "yes, exact line", "partial": "yes, part of a line",
+                "not_found": "NOT FOUND"}
+AGREEMENT = {"agree": "agree", "differ": "DIFFER", "no_rule_technique": "no rule named one",
+             "model_named_none": "model named none"}
+
+
+def verification_blocks(result: dict) -> list[tuple]:
+    """How this result is tied to this log. Empty for results from before the
+    verification layer existed."""
+    v = result.get("verification")
+    if not v:
+        return []
+    fp, r, g, x = v["fingerprint"], v["receipt"], v["grounding"], v["cross_check"]
+    b: list[tuple] = [("h2", "Verification")]
+    if v["status"] == "verified":
+        b.append(("p", "Verified: the log reached the model, and every quoted line and "
+                       "indicator was found in it."))
+    else:
+        b.append(("p", f"Check needed: {len(v['warnings'])} problem(s) found."))
+        b.append(("note", "\n".join(f"- {w}" for w in v["warnings"])))
+
+    rows = [[q["text"], "quoted line", QUOTE_STATUS[q["status"]]] for q in g["quotes"]]
+    rows += [[i["value"], INDICATOR_LABELS.get(i["type"], i["type"]),
+              "yes" if i["found"] else "NOT FOUND"] for i in g["indicators"]]
+    if rows:
+        b.append(("table", ["Evidence item", "Kind", "In the log"], rows))
+
+    model = r["model_reported"] or "not reported"
+    if r.get("model_digest"):
+        model += f" ({r['model_digest'][:19]})"
+    sent = f"{fp['chars_sent']:,} of {fp['chars_total']:,} characters, {fp['lines_sent']} of {fp['lines_total']} lines"
+    checks = [
+        ["Request ID", result.get("request_id") or "-"],
+        ["Log SHA-256", fp["log_sha256"]],
+        ["Sent to model", sent + (" (TRUNCATED)" if fp["truncated"] else "")],
+        ["Model that answered", model],
+        ["Tokens read / written", f"{r['prompt_tokens'] if r['prompt_tokens'] is not None else '-'} / "
+                                  f"{r['output_tokens'] if r['output_tokens'] is not None else '-'}"
+                                  f" (context window {r['num_ctx']:,})"],
+        ["Settings", f"temperature {r['temperature']}, seed {r['seed']}"],
+        ["Prompt SHA-256", r["prompt_sha256"]],
+        ["Reply SHA-256", r["output_sha256"]],
+        ["Rules vs model", f"technique {AGREEMENT[x['technique_agreement']]}; model said "
+                           f"{x['model_verdict']}/{x['model_severity']}"
+                           + ("; rules raised it" if x["rules_raised"] else "")],
+    ]
+    a = v.get("audit")
+    checks.append(["Audit record", f"#{a['seq']}, hash {a['hash']}" if a else "NOT WRITTEN"])
+    b.append(("table", ["Check", "Value"], checks))
     return b
 
 
@@ -110,7 +166,8 @@ class _PDF(FPDF):
                   align="C")
 
 
-_COL_WIDTHS = {"Verdict": (1.2, 1, 1, 3), "Type": (1, 3), "Rule": (3, 1.2, 1.3, 4)}
+_COL_WIDTHS = {"Verdict": (1.2, 1, 1, 3), "Type": (1, 3), "Rule": (3, 1.2, 1.3, 4),
+               "Evidence item": (5, 1.2, 1.3), "Check": (1.3, 4)}
 
 
 def build_pdf(result: dict, log: str, source: str | None = None,

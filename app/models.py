@@ -6,7 +6,7 @@ consume.
 """
 import json
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -106,6 +106,91 @@ class AnalyzeRequest(BaseModel):
     )
 
 
+# --- verification: evidence that this log reached the model, and that the
+# answer is about this log. Built by app/verify.py, app/grounding.py, app/audit.py.
+
+class InputFingerprint(BaseModel):
+    """What was received, and how much of it the model was actually given."""
+
+    log_sha256: str
+    sent_sha256: str = Field(..., description="Hash of the text placed in the prompt")
+    chars_total: int
+    chars_sent: int
+    lines_total: int
+    lines_sent: int
+    truncated: bool
+
+
+class LLMReceipt(BaseModel):
+    """Ollama's own account of the call, not our configuration."""
+
+    model_requested: str
+    model_reported: Optional[str] = Field(None, description="The model Ollama says answered")
+    model_digest: Optional[str] = Field(None, description="Hash of the model weights")
+    created_at: Optional[str] = None
+    prompt_tokens: Optional[int] = Field(None, description="Tokens the model read")
+    output_tokens: Optional[int] = None
+    total_duration_ms: Optional[int] = None
+    load_duration_ms: Optional[int] = None
+    num_ctx: int
+    temperature: float
+    seed: int
+    prompt_sha256: str
+    output_sha256: str = Field(..., description="Hash of the model's raw reply")
+
+
+class QuoteCheck(BaseModel):
+    text: str
+    status: Literal["exact", "partial", "not_found"]
+
+
+class IndicatorCheck(BaseModel):
+    type: str
+    value: str
+    found: bool
+
+
+class Grounding(BaseModel):
+    """Every quoted line and indicator, checked against the text the model saw."""
+
+    status: Literal["grounded", "partial", "ungrounded", "no_evidence"]
+    score: Optional[float] = Field(None, description="Share of items found; None if none given")
+    quotes_found: int
+    quotes_total: int
+    indicators_found: int
+    indicators_total: int
+    quotes: list[QuoteCheck] = []
+    indicators: list[IndicatorCheck] = []
+
+
+class CrossCheck(BaseModel):
+    """The model's own answer, before the rules touched it, against the rules."""
+
+    model_verdict: Verdict
+    model_severity: Severity
+    model_technique: Optional[str] = None
+    rule_techniques: list[str] = []
+    technique_agreement: Literal["agree", "differ", "no_rule_technique", "model_named_none"]
+    rules_raised: bool
+
+
+class AuditRef(BaseModel):
+    request_id: str
+    seq: int
+    hash: str
+
+
+class Verification(BaseModel):
+    status: Literal["verified", "check"] = Field(
+        ..., description="'verified' only when no warning was raised")
+    warnings: list[str] = []
+    fingerprint: InputFingerprint
+    receipt: LLMReceipt
+    grounding: Grounding
+    cross_check: CrossCheck
+    audit: Optional[AuditRef] = None
+
+
 class AnalyzeResponse(BaseModel):
     # Kept so the contract documented in the report (§4.1) still holds.
     response: str
@@ -114,3 +199,16 @@ class AnalyzeResponse(BaseModel):
     model: str
     prompt_version: str
     latency_ms: int
+    request_id: Optional[str] = None
+    verification: Optional[Verification] = None
+
+
+class LogLookup(BaseModel):
+    log: str = Field(..., min_length=1)
+
+
+class ChainReport(BaseModel):
+    records: int
+    ok: bool
+    first_broken_seq: Optional[int] = None
+    reason: Optional[str] = None

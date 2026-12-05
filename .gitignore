@@ -10,3 +10,6 @@ data/runs/
 
 # n8n triage output
 data/incidents/
+
+# Audit trail of analyses (hashes and model output, written by the API)
+data/audit/

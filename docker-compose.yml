@@ -12,6 +12,9 @@ services:
     image: ai-log-analyzer-soc
     environment:
       OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+    volumes:
+      # The hash-chained audit trail must outlive the container.
+      - audit_data:/app/data/audit
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -68,5 +71,6 @@ services:
       - "11434:11434"
 
 volumes:
+  audit_data:
   n8n_data:
   ollama_data:

@@ -1,11 +1,14 @@
 """FastAPI service for AI-powered security log analysis."""
 import logging
+import sqlite3
+import uuid
 
 from fastapi import FastAPI, HTTPException
 
-from . import llm, prefilter
+from . import audit, grounding, llm, prefilter, verify
 from .config import settings
-from .models import AnalyzeRequest, AnalyzeResponse, PrefilterReport
+from .models import (AnalyzeRequest, AnalyzeResponse, ChainReport, LogLookup,
+                     PrefilterReport, Verification)
 
 log = logging.getLogger("soc")
 
@@ -37,6 +40,7 @@ async def healthz() -> dict:
         "configured_model": settings.ollama_model,
         "available_models": available,
         "prompt_version": settings.prompt_version,
+        "model_digest": llm._digest_for(settings.ollama_model),
     }
 
 
@@ -51,10 +55,12 @@ async def prefilter_only(request: AnalyzeRequest) -> PrefilterReport:
 
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
-    """Analyze raw log text: deterministic rules first, then the model."""
+    """Analyze raw log text: deterministic rules first, then the model, then
+    the checks that tie the model's answer to this log (see app/verify.py)."""
+    request_id = uuid.uuid4().hex
     report = prefilter.run(request.log)
     try:
-        analysis, latency_ms = await llm.analyze(request.log, request.source)
+        call = await llm.generate(request.log, request.source)
     except llm.LLMUnavailable as exc:
         raise HTTPException(status_code=503, detail=f"AI engine unavailable: {exc}") from exc
     except llm.LLMBadOutput as exc:
@@ -63,8 +69,18 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             status_code=502, detail="AI engine returned malformed analysis"
         ) from exc
 
+    analysis = call.analysis
+    # Judge the model's own answer, before the rules adjust it.
+    model_answer = analysis.model_copy(deep=True)
+    grounded = grounding.check(model_answer, llm.sent_text(request.log))
+
     # Rules override the model upward, never downward.
     report.applied_floor = prefilter.apply_floor(analysis, report)
+
+    verification = verify.build(request.log, call, grounded,
+                                verify.cross_check(model_answer, report))
+    verification.audit = _audit(request_id, request.source, call, analysis, report,
+                                verification)
 
     return AnalyzeResponse(
         response=analysis.summary,
@@ -72,5 +88,60 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
         prefilter=report,
         model=settings.ollama_model,
         prompt_version=settings.prompt_version,
-        latency_ms=latency_ms,
+        latency_ms=call.latency_ms,
+        request_id=request_id,
+        verification=verification,
     )
+
+
+def _audit(request_id, source, call, analysis, report, v: Verification):
+    """Write the audit record. A failed write is reported, not hidden, but it
+    does not withhold an analysis the analyst may need now."""
+    record = {
+        "request_id": request_id,
+        "log_sha256": v.fingerprint.log_sha256,
+        "source": source,
+        "fingerprint": v.fingerprint.model_dump(),
+        "prompt_version": settings.prompt_version,
+        "receipt": v.receipt.model_dump(),
+        "raw_output": call.raw_output,
+        "rules": {"floor": report.severity_floor.value,
+                  "signals": [s.rule_id for s in report.signals],
+                  "raised_model": report.applied_floor},
+        "final": {"verdict": analysis.verdict.value, "severity": analysis.severity.value,
+                  "technique_id": analysis.mitre.technique_id},
+        "grounding": {"status": v.grounding.status, "score": v.grounding.score},
+        "verification_status": v.status,
+        "warnings": v.warnings,
+    }
+    try:
+        return audit.append(record)
+    except (sqlite3.Error, OSError) as exc:
+        log.error("audit write failed for %s: %s", request_id, exc)
+        v.warnings.append(f"The audit record could not be written ({exc}).")
+        v.status = "check"
+        return None
+
+
+# --- audit trail -------------------------------------------------------------
+
+@app.get("/audit/chain", response_model=ChainReport)
+async def audit_chain() -> ChainReport:
+    """Recompute the hash chain: has any stored record been altered?"""
+    return audit.verify_chain()
+
+
+@app.post("/audit/lookup")
+async def audit_lookup(request: LogLookup) -> dict:
+    """Which stored analyses were run on exactly this log? Hashes it and looks
+    the hash up; the log itself is never stored."""
+    digest = llm.sha256(request.log)
+    return {"log_sha256": digest, "records": audit.find_by_log(digest)}
+
+
+@app.get("/audit/{request_id}")
+async def audit_record(request_id: str) -> dict:
+    found = audit.get(request_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="no audit record with that request_id")
+    return found

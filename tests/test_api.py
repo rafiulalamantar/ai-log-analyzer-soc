@@ -6,9 +6,9 @@ import httpx
 
 from app import llm
 from app.main import app
-from app.models import Analysis
+from app.models import Analysis, Severity, Verdict
 
-from .helpers import fails_with, respond, transport_for
+from .helpers import fails_with, respond, stub_generate, transport_for
 
 client = TestClient(app)
 
@@ -35,7 +35,7 @@ def test_analyze_returns_structured_assessment(monkeypatch):
     async def fake(log, source=None):
         return STUB.model_copy(deep=True), 1234
 
-    monkeypatch.setattr(llm, "analyze", fake)
+    stub_generate(monkeypatch, fake)
     body = client.post("/analyze", json={"log": "Failed password for admin"}).json()
 
     assert body["analysis"]["severity"] == "high"
@@ -53,7 +53,7 @@ def test_unreachable_engine_returns_503(monkeypatch):
     async def boom(log, source=None):
         raise llm.LLMUnavailable("connection refused")
 
-    monkeypatch.setattr(llm, "analyze", boom)
+    stub_generate(monkeypatch, boom)
     assert client.post("/analyze", json={"log": "x"}).status_code == 503
 
 
@@ -61,7 +61,7 @@ def test_malformed_model_output_returns_502(monkeypatch):
     async def bad(log, source=None):
         raise llm.LLMBadOutput("not json")
 
-    monkeypatch.setattr(llm, "analyze", bad)
+    stub_generate(monkeypatch, bad)
     assert client.post("/analyze", json={"log": "x"}).status_code == 502
 
 
@@ -124,7 +124,7 @@ def test_analyze_includes_the_prefilter_report(monkeypatch):
     async def fake(log, source=None):
         return STUB.model_copy(deep=True), 100
 
-    monkeypatch.setattr(llm, "analyze", fake)
+    stub_generate(monkeypatch, fake)
     log = "Oct  9 16:40:13 db02 useradd[7721]: new user: name=svc, UID=0, GID=0, home=/home/svc"
     body = client.post("/analyze", json={"log": log}).json()
 
@@ -134,13 +134,13 @@ def test_analyze_includes_the_prefilter_report(monkeypatch):
 
 def test_analyze_raises_an_undercalled_model_verdict(monkeypatch):
     undercalled = STUB.model_copy(deep=True)
-    undercalled.severity = "medium"
-    undercalled.verdict = "suspicious"
+    undercalled.severity = Severity.medium
+    undercalled.verdict = Verdict.suspicious
 
     async def fake(log, source=None):
         return undercalled, 100
 
-    monkeypatch.setattr(llm, "analyze", fake)
+    stub_generate(monkeypatch, fake)
     log = "Oct  9 16:40:13 db02 useradd[7721]: new user: name=svc, UID=0, GID=0, home=/home/svc"
     body = client.post("/analyze", json={"log": log}).json()
 

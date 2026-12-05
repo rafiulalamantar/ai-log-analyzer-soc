@@ -15,7 +15,8 @@ COPY dashboard/ dashboard/
 COPY data/samples/ data/samples/
 COPY data/holdout/ data/holdout/
 
-RUN useradd --create-home --uid 1000 soc
+RUN useradd --create-home --uid 1000 soc \
+    && mkdir -p data/audit && chown soc data/audit
 USER soc
 
 EXPOSE 8000 8501

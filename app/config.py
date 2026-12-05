@@ -14,6 +14,13 @@ class Settings:
     llm_timeout_seconds: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
     max_log_chars: int = int(os.getenv("MAX_LOG_CHARS", "20000"))
     prompt_version: str = os.getenv("PROMPT_VERSION", "analyze_v2")
+    # Fixed seed + low temperature: the same log and prompt give the same answer,
+    # so a result can be re-run and compared during review.
+    llm_seed: int = int(os.getenv("LLM_SEED", "42"))
+    # Ollama silently drops the start of a prompt longer than its context
+    # window; setting it explicitly lets the receipt check that it did not.
+    llm_num_ctx: int = int(os.getenv("LLM_NUM_CTX", "8192"))
+    audit_db: str = os.getenv("AUDIT_DB", str(BASE_DIR.parent / "data" / "audit" / "audit.db"))
 
     @property
     def prompt_path(self) -> Path:

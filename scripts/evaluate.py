@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import llm, mitre, prefilter  # noqa: E402
+from app import grounding, llm, mitre, prefilter  # noqa: E402
 from app.config import settings as base_settings  # noqa: E402
 from app.models import Analysis, Severity  # noqa: E402
 
@@ -86,11 +86,41 @@ async def run_model(version: str, data: Path, labels: dict) -> dict[str, dict]:
     for i, name in enumerate(labels, 1):
         print(f"  [{i}/{len(labels)}] {name}", flush=True)
         try:
-            analysis, latency = await llm.analyze((data / name).read_text(), name)
+            log = (data / name).read_text()
+            call = await llm.generate(log, name)
         except (llm.LLMUnavailable, llm.LLMBadOutput) as exc:
             out[name] = {"error": type(exc).__name__, "detail": str(exc)[:160]}
             continue
-        out[name] = {"analysis": analysis, "latency_ms": latency}
+        out[name] = {"analysis": call.analysis, "latency_ms": call.latency_ms,
+                     "grounding": grounding.check(call.analysis, llm.sent_text(log)),
+                     "prompt_tokens": call.receipt.prompt_tokens,
+                     "truncated": len(llm.sent_text(log)) < len(log)}
+    return out
+
+
+def grounding_summary(runs: dict[str, dict[str, dict]]) -> list[str]:
+    """How much of the model's evidence is actually in the log, per version."""
+    out = ["", "## Grounding", "",
+           "Is the model's evidence in the log it was given? Deterministic string matching",
+           "(app/grounding.py), so this measures the model, not another model.", "",
+           "| version | quoted lines found | indicators found | samples fully grounded "
+           "| samples ungrounded | max prompt tokens | truncated |",
+           "|---|---|---|---|---|---|---|"]
+    for version, results in runs.items():
+        ok = [r for r in results.values() if "grounding" in r]
+        gs = [r["grounding"] for r in ok]
+        qf, qt = sum(g.quotes_found for g in gs), sum(g.quotes_total for g in gs)
+        inf, it = sum(g.indicators_found for g in gs), sum(g.indicators_total for g in gs)
+        full = sum(g.status == "grounded" for g in gs)
+        none = sum(g.status == "ungrounded" for g in gs)
+        tokens = max((r["prompt_tokens"] or 0 for r in ok), default=0)
+        out.append(f"| {version} | {qf}/{qt} | {inf}/{it} | {full}/{len(gs)} | {none}/{len(gs)} "
+                   f"| {tokens} | {sum(r['truncated'] for r in ok)} |")
+    missing = [(v, name, q.text) for v, results in runs.items() for name, r in results.items()
+               if "grounding" in r for q in r["grounding"].quotes if q.status == "not_found"]
+    if missing:
+        out += ["", "Quoted lines not found in the log:", ""]
+        out += [f"- {v} · {name}: `{text[:120]}`" for v, name, text in missing]
     return out
 
 
@@ -127,7 +157,8 @@ def combine(runs: dict[str, dict], data: Path) -> dict[str, dict]:
     return out
 
 
-def render(dataset: str, all_rows: dict[str, list[dict]], labels: dict) -> str:
+def render(dataset: str, all_rows: dict[str, list[dict]], labels: dict,
+           runs: dict[str, dict[str, dict]] | None = None) -> str:
     attacks = sum(1 for v in labels.values() if v["verdict"] != "benign")
     in_scope = sum(1 for v in labels.values() if v.get("in_rule_scope"))
     out = [
@@ -154,6 +185,8 @@ def render(dataset: str, all_rows: dict[str, list[dict]], labels: dict) -> str:
 
     out += ["", "Precision and recall are over attack-vs-benign, which is the decision an",
             "analyst acts on. FP counts benign samples reported as an attack.", ""]
+    if runs:
+        out += grounding_summary(runs)
 
     for config, rows in all_rows.items():
         out += ["", f"## {config}", "", "| sample | in scope | verdict | severity | technique | v | s | m |",
@@ -184,16 +217,18 @@ async def main() -> None:
     versions = [v for v in args.versions.split(",") if v]
 
     all_rows = {"rules": rows_for(None, data, labels)}
+    all_runs = {}
     print(f"scored rules over {len(labels)} samples (no model)", flush=True)
 
     for version in versions:
         print(f"running {version} ...", flush=True)
         runs = await run_model(version, data, labels)
+        all_runs[version] = runs
         all_rows[version] = rows_for(runs, data, labels)
         # Free: the floor reuses the model's output, so every version gets one.
         all_rows[f"{version}+rules"] = rows_for(combine(runs, data), data, labels)
 
-    report = render(args.dataset, all_rows, labels)
+    report = render(args.dataset, all_rows, labels, all_runs)
     out = Path("data/eval") / f"results_{args.dataset}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report)
